@@ -1,0 +1,2 @@
+{"step":1,"headers":{"Authorization":"Bearer SIMULATED-ONLY"},"events":[{"memo":"demo-alpha","ms":12}],"input":"fictional prompt","debug":"team@example.invalid"}
+{"step":2,"events":[{"memo":"demo-alpha","ms":41},{"memo":"demo-beta","ms":5}],"note":"ticket FAKE-712","status":"ok"}
