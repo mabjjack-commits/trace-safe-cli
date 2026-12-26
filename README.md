@@ -1,6 +1,6 @@
 # TraceSafe
 
-Prepare small JSON traces for manual review before sharing a bug report. Keep timings, status codes and event order while suppressing selected values. Runs offline with Python 3.9+ on macOS and Linux. No dependencies, telemetry, file discovery or remote checks.
+Prepare small JSON traces for manual review before sharing a bug report. Choose a coarse latency histogram, validated event metrics or targeted value masking. Runs offline with Python 3.9+ on macOS and Linux. No dependencies, telemetry, file discovery or remote checks.
 
 [中文简述](#中文简述) · [Synthetic trace](tests/fixtures/demo.jsonl) · [MIT](LICENSE)
 
@@ -8,11 +8,47 @@ Prepare small JSON traces for manual review before sharing a bug report. Keep ti
 
 | Goal | Command | What survives |
 | --- | --- | --- |
+| Share a latency distribution | `--aggregate --out latency.json` | Fixed buckets with rounded counts meeting a minimum |
+| Check a summary | `--check-aggregate` | Read-only format check |
 | Prepare a small performance example | `--strict --out metrics.jsonl` | Only validated fields from the fixed metrics-v1 schema |
 | Check the exact file you plan to share | `--check` | Read-only policy result on stdout |
 | Keep context for local debugging | `--rules policy.json --out review.jsonl` | Original keys and all values outside the masking rules |
 
 **Review the final file locally.** These modes reduce exposure. None establishes anonymity, verifies the meaning of a field or guarantees that a file is safe to publish. Share only the minimum necessary.
+
+## Publish a coarse latency summary
+
+Use this mode when a bug report needs the scale of slowdowns without individual timings or event order. Start with the [synthetic timing fixture](tests/fixtures/timings.jsonl). Run from the repository root and choose a fresh output path.
+
+```sh
+python3 -I tracesafe.py tests/fixtures/timings.jsonl --aggregate --dry-run
+python3 -I tracesafe.py tests/fixtures/timings.jsonl --aggregate --out latency.json
+python3 -I tracesafe.py latency.json --check-aggregate --min-count 5
+```
+
+The fixture has 22 timed events. Its five raw counts in ascending latency order are 6, 3, 11, 1 and 1. Only the first and third reach the default threshold. The resulting file contains one compact JSON object with alphabetically sorted keys and a final LF.
+
+```json
+{"bucket_counts":{"ms_0_9":5,"ms_10000_plus":null,"ms_1000_9999":null,"ms_100_999":10,"ms_10_99":null},"min_count":5,"policy":"latency-v1","visible_floor":15}
+```
+
+### Counting and suppression
+
+1. `--aggregate` applies the same [metrics-v1](#what-metrics-v1-accepts) selection, type checks, size limits and depth limits as strict export. Unknown fields and their descendants are omitted. A missing selection or malformed event blocks the whole run. You can narrow the population with `--select '/events/*'`.
+2. Each selected object with `ms` or `duration_ms` contributes one measurement. Both keys in one event must agree and count once. Objects without a timing still undergo validation. Timed parents and timed children count separately, so durations can overlap. Choose comparable events before interpreting this histogram.
+3. The fixed inclusive ranges in milliseconds are 0–9, 10–99, 100–999, 1,000–9,999 and 10,000–86,400,000. Labels, status values, exact measurements, identifiers, original keys and event ordering are never carried into the summary.
+4. Choose `--min-count` once from 5 (default), 10 or 20. For threshold **k**, counts below **k**, including zero, become `null`. Larger counts round down to a multiple of **k**. A visible 10 at threshold 5 represents 10 to 14 events. `visible_floor` sums the visible rounded counts. It is a lower bound on timed events. No separate raw total, count of hidden events or percentage is emitted.
+5. If no bucket qualifies, the CLI returns exit 5 with `insufficient_data` and creates no file. Try the smaller `tests/fixtures/demo.jsonl` to see this. Other policy failures include `invalid_metrics` and `conflicting_timing`. The input limit is 500,000 timed events in addition to the strict limits. Aggregate output always uses a new `.json` file, even for JSONL input. Stdout reports only the policy and a fixed result label.
+
+### Verify the file before sharing
+
+`--check-aggregate` reads a single `.json` file of up to 1,024 bytes. It checks exact fields, policy, threshold, five buckets, integer multiples, sum, bounds and canonical bytes. Without `--min-count` it accepts any supported threshold. Supply one to require that exact value. The checker never opens the original trace. Stop on **any nonzero exit**.
+
+```json
+{"policy": "latency-v1", "result": "format_only"}
+```
+
+**A successful check confirms format only.** A fabricated but internally consistent summary can pass. The tool cannot certify provenance, accuracy, anonymity or differential privacy. A single person or request may contribute many events. Bucket counts, visible totals and comparisons between overlapping exports can disclose sensitive activity. Rounded values can even equal true counts. Avoid sharing overlapping subsets or multiple thresholds for the same data. Review the final file and its filename locally.
 
 ## Export and check a metrics trace
 
@@ -65,7 +101,7 @@ python3 -I tracesafe.py events.jsonl --check
 
 Selection starts at each record. Use exact keys, zero-based array indices, `~1` for slash and `~0` for tilde. A whole `*` segment matches every element of a **nonempty array only** and preserves nesting. For example, `/runs/*/trace` requires a trace in every run in every record. A literal star key cannot be selected. Omit `--select` to start at the root. Never put private values in command arguments, which may appear in shell history or process listings.
 
-Only the selected subtree is projected. Each discarded field inside that subtree counts once as `omitted_field`, regardless of its size. Siblings outside the selection are excluded from counts. A successful dry run reports `projectable`. Incompatible flags fail before reading input. Use `--select` only with `--strict` and keep `--rules` and `--link` for the original masking mode.
+Only the selected subtree is projected. Each discarded field inside that subtree counts once as `omitted_field`, regardless of its size. Siblings outside the selection are excluded from counts. A successful dry run reports `projectable`. Incompatible flags fail before reading input. Use `--select` only with `--strict` or `--aggregate` and keep `--rules` and `--link` for the original masking mode.
 
 ### What the check enforces
 
@@ -118,11 +154,24 @@ Publication requires a filesystem supporting hard links. The CLI stages a privat
 | 2 | Invalid invocation or source suffix |
 | 3 | Invalid data, size limits, invalid selector syntax or unmatched masking rule |
 | 4 | I/O failure, including occupied destination |
-| 5 | Strict policy blocked export or check, including missing selections. JSON report on stdout |
+| 5 | Strict or aggregate policy blocked export or check, including missing selections and insufficient samples. JSON report on stdout |
 
 ## 中文简述
 
-TraceSafe 在本机处理显式指定的 JSON 或 JSONL 文件。分享性能问题时，优先用 `--strict --dry-run` 预检，再用 `--strict --out metrics.jsonl` 导出。严格模式只保留经过校验的计时、步骤、状态和事件结构。可用 `--select '/events/*'` 提取嵌套数组。任一记录或数组分支缺少指定路径，整批不写出。
+TraceSafe 在本机处理显式指定的 JSON 或 JSONL 文件。如果只想说明性能分布，优先用汇总模式。下面的合成样例可以直接复验。
+
+```sh
+python3 -I tracesafe.py tests/fixtures/timings.jsonl --aggregate --out summary.json
+python3 -I tracesafe.py summary.json --check-aggregate --min-count 5
+```
+
+汇总模式复用严格校验，只对选中结构中的 `ms` 和 `duration_ms` 计数。同一事件两者相同时只计一次，不同则整批拦截。父子事件有各自的耗时时分别计数，可能重叠。支持用 `--select '/events/*'` 缩小范围。未知字段及其子树会被移除。最多处理 50 万条计时。
+
+五个固定区间按毫秒划分，分别为 0–9、10–99、100–999、1,000–9,999 和 10,000–86,400,000。门槛 `--min-count` 只能指定一次，可选 5、10、20，默认 5。空桶和低于门槛的桶都写为 `null`，其余计数向下取整为门槛的倍数。样例有 22 条计时，原始桶计数依次为 6、3、11、1、1。默认只显示 5 和 10，`visible_floor` 为 15，仅表示可见计数下界。所有桶都未达标时返回退出码 5，不生成文件。
+
+`--check-aggregate` 只读核验 1,024 字节以内的汇总 JSON。指定门槛时必须完全匹配。返回 `format_only` 仅说明格式和计数关系符合规则，手工编造的合规数据也能通过。门槛按事件计算，一人可能产生很多事件。可见计数、下界和多次发布的差异都可能泄露活动信息。该模式不提供匿名或差分隐私保证，避免分享同一批数据的多个门槛或重叠子集。
+
+如果确实需要保留逐条指标，用 `--strict --dry-run` 预检，再用 `--strict --out metrics.jsonl` 导出。严格模式只保留经过校验的计时、步骤、状态和事件结构。可用 `--select '/events/*'` 提取嵌套数组。任一记录或数组分支缺少指定路径，整批不写出。
 
 对准备分享的文件单独执行 `python3 -I tracesafe.py metrics.jsonl --check`。只读检查同时核对字段、类型和文件格式。退出码 5 表示策略拦截，其他非零退出码也应停止分享。通过检查仍需人工确认，合规的数字可能是标识符，时间、顺序和次数也可能暴露身份或活动。
 

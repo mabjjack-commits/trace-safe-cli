@@ -4,3 +4,4 @@ __pycache__/
 *.jsonl
 !tests/fixtures/demo.jsonl
 !tests/fixtures/rules.json
+!tests/fixtures/timings.jsonl
