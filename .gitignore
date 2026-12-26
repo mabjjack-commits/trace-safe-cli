@@ -1,0 +1,6 @@
+__pycache__/
+.DS_Store
+*.json
+*.jsonl
+!tests/fixtures/demo.jsonl
+!tests/fixtures/rules.json
