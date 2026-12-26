@@ -366,5 +366,241 @@ class MetricsPolicy(unittest.TestCase):
         self.assertFalse(list(self.root.glob(".tracesafe-*")))
 
 
+class LatencyCLI(unittest.TestCase):
+    """Independent black-box checks. Never import the CLI's schema or encoder."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.src = self.root / "PRIVATE.json"
+        self.out = self.root / "summary.json"
+        self.src.write_bytes(b'[{"ms":1},{"ms":2},{"ms":3},{"ms":4},{"ms":5}]\n')
+
+    def invoke(self, *args, code=0, result="ready"):
+        run = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.root,
+                             capture_output=True, timeout=45)
+        self.assertEqual(run.returncode, code, (run.stdout, run.stderr))
+        if code in (0, 5):
+            self.assertEqual(run.stderr, b"")
+            self.assertEqual(json.loads(run.stdout), {"policy": "latency-v1", "result": result})
+        else:
+            self.assertEqual(run.stdout, b"")
+            self.assertEqual(run.stderr, {
+                2: b"Invalid arguments. See --help.\n",
+                3: b"Invalid input or rules.\n",
+                4: b"I/O failure. Check source and destination.\n",
+            }[code])
+
+    def export(self, *args, code=0, result="ready"):
+        original = self.src.read_bytes()
+        before = set(self.root.iterdir())
+        self.invoke(self.src, "--aggregate", "--out", self.out, *args, code=code, result=result)
+        self.assertEqual(self.src.read_bytes(), original)
+        self.assertEqual(set(self.root.iterdir()), before if code else before | {self.out})
+        if not code:
+            self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
+            return self.out.read_bytes()
+
+    def check(self, *args, code=0):
+        before = self.out.read_bytes()
+        names = set(self.root.iterdir())
+        self.invoke(self.out, "--check-aggregate", *args, code=code,
+                    result="blocked" if code else "format_only")
+        self.assertEqual(self.out.read_bytes(), before)
+        self.assertEqual(set(self.root.iterdir()), names)
+
+    @staticmethod
+    def canonical(obj):
+        return (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    @classmethod
+    def expected(cls, durations, step=5):
+        ranges = {"ms_0_9": (0, 10), "ms_10_99": (10, 100), "ms_100_999": (100, 1000),
+                  "ms_1000_9999": (1000, 10000), "ms_10000_plus": (10000, 86400001)}
+        bins = {}
+        for key, (low, high) in ranges.items():
+            count = sum(low <= d < high for d in durations)
+            bins[key] = count - count % step if count >= step else None
+        return cls.canonical({"policy": "latency-v1", "min_count": step,
+                              "visible_floor": sum(x or 0 for x in bins.values()),
+                              "bucket_counts": bins})
+
+    def test_documented_histogram_and_dry_run(self):
+        self.src = FIX / "timings.jsonl"
+        self.invoke(self.src, "--aggregate", "--dry-run")
+        self.assertFalse(self.out.exists())
+        expected = (b'{"bucket_counts":{"ms_0_9":5,"ms_10000_plus":null,"ms_1000_9999":null,'
+                    b'"ms_100_999":10,"ms_10_99":null},"min_count":5,"policy":"latency-v1",'
+                    b'"visible_floor":15}\n')
+        self.assertEqual(self.export(), expected)
+        self.check("--min-count", "5")
+        self.check("--min-count", "10", code=5)
+
+    def test_inclusive_edges(self):
+        # Each bucket lands on a rounding boundary. Moving a single edge matters.
+        values = []
+        for count, (low, high) in enumerate([(0, 9), (10, 99), (100, 999),
+                                              (1000, 9999), (10000, 86400000)], 1):
+            values.extend([low] + [high] * (count * 5 - 1))
+        self.src.write_text(json.dumps([{"duration_ms": d} for d in values]))
+        self.assertEqual(self.export(), self.expected(values))
+        self.check()
+
+    def test_permutations_and_jsonl_partition(self):
+        rng = random.Random(510)
+        values = [rng.randrange(10 ** rng.randrange(1, 8)) for _ in range(750)]
+        rows = [{"ms": d, "status": "ok", "step": i, "PRIVATE\n": "PRIVATE",
+                 "unknown": {"ms": 7, "status": "PRIVATE"}} for i, d in enumerate(values)]
+        for i in range(4):
+            rng.shuffle(rows)
+            self.out = self.root / f"out{i}.json"
+            if i % 2:
+                self.src = self.root / "PRIVATE.jsonl"
+                self.src.write_bytes(b"\r\n".join(json.dumps(o).encode() for o in rows))
+            else:
+                self.src = self.root / "PRIVATE.json"
+                self.src.write_text(json.dumps({"events": [rows[:200], rows[200:]]}))
+            self.assertEqual(self.export(), self.expected(values))
+            self.check()
+
+    def test_rare_bins_and_remainders_do_not_change_bytes(self):
+        for i in range(5):
+            self.out = self.root / f"out{i}.json"
+            durations = [8] * (5 + i) + [11, 110, 1001, 712345] * i
+            self.src.write_text(json.dumps([{"ms": d} for d in durations]))
+            self.assertEqual(self.export(), self.expected([0] * 5))
+
+    def test_minimums(self):
+        for threshold in (5, 10, 20):
+            values = [7] * (threshold - 1) + [50] * threshold + [302] * (3 * threshold - 1)
+            self.src.write_text(json.dumps([{"ms": v} for v in values]))
+            self.out = self.root / f"out{threshold}.json"
+            self.assertEqual(self.export("--min-count", str(threshold)),
+                             self.expected(values, threshold))
+            self.check()
+            self.check("--min-count", str(threshold))
+
+    def test_small_or_untimed(self):
+        for rows in ([{"ok": True}], [{"ms": 55}] * 4,
+                     [{"ms": v} for v in [1, 10, 100, 1000, 10000] * 4]):
+            self.src.write_text(json.dumps(rows))
+            self.export(code=5, result="insufficient_data")
+
+    def test_nested_selection_and_timing_aliases(self):
+        event = {"ms": 45, "duration_ms": 45, "events": [{"ok": True}],
+                 "spans": [[{"duration_ms": 123}]], "PRIVATE": {"ms": 0}}
+        self.src.write_text(json.dumps({"batch": [{"slice": event, "ms": 2}] * 5}))
+        self.assertEqual(self.export("--select", "/batch/*/slice"),
+                         self.expected([45, 123] * 5))
+
+    def test_conflicting_aliases_and_compatibility(self):
+        self.src.write_text(json.dumps([{"ms": 45, "duration_ms": 46}] * 10))
+        self.export(code=5, result="conflicting_timing")
+        # metrics-v1 still accepts two valid fields independently.
+        run = subprocess.run([sys.executable, "-I", CLI, self.src, "--strict", "--out", self.out],
+                             capture_output=True, timeout=10, check=True)
+        self.assertEqual(json.loads(run.stdout)["result"], "projectable")
+        self.assertEqual(json.loads(self.out.read_bytes()), json.loads(self.src.read_bytes()))
+
+    def test_late_failure_and_selection(self):
+        self.src = self.root / "PRIVATE.jsonl"
+        valid = b'{"slice":{"ms":8}}\n' * 10
+        for tail in (b'{"ms":2}', b'{"slice":{"status":"PRIVATE"}}', b'{"slice":[]}'):
+            self.src.write_bytes(valid + tail)
+            self.export("--select", "/slice", code=5, result="invalid_metrics")
+        self.src.write_bytes(valid + b'{"ms":2}\nPRIVATE')
+        self.export("--select", "/slice", code=3)
+
+    def test_malformed_and_duplicate_keys(self):
+        for raw in (b"", b"[NaN]", b'{"ms":1,"\\u006ds":2}', b'{"PRIVATE":{"x":1,"x":2}}',
+                    b'{"ms":1,"note":"\xff"}', b'{"PRIVATE":'):
+            self.src.write_bytes(raw)
+            self.export(code=3)
+
+    def test_invalid_fields_even_if_ignored_by_histogram(self):
+        for raw in (b'{"ms":1.0}', b'{"ms":true}', b'{"ms":-0}', b'{"ms":"0"}',
+                    b'{"ms":86400001}', b'{"ms":8,"ok":0}', b'{"ms":4,"status":"PRIVATE"}',
+                    b'{"ms":0,"step":1000001}', b'{"ms":3,"http_status":99}', b'[]', b'{}'):
+            self.src.write_bytes(b'[{"ms":1},' + raw + b']')
+            self.export(code=5, result="invalid_metrics")
+
+    def test_invalid_options(self):
+        for flags in (["--strict"], ["--rules", "PRIVATE"], ["--link"],
+                      ["--min-count", "4"], ["--min-count", "05"], ["--min-count", "PRIVATE"],
+                      ["--min-count", "10", "--min-count", "10"],
+                      ["--min-count", "20", "--min-count=5"]):
+            self.export(*flags, code=2)
+        for flags in (["--check-aggregate", "--aggregate"], ["--check-aggregate", "--link"],
+                      ["--check-aggregate", "--select", "/PRIVATE"],
+                      ["--check-aggregate", "--min-count", "5", "--min-count", "20"],
+                      ["--check-aggregate", "--out", self.out], ["--check", "--aggregate"],
+                      ["--dry-run", "--min-count", "5"], ["--check", "--min-count", "5"],
+                      ["--aggregate", "--out", "PRIVATE.jsonl"]):
+            self.invoke(self.src, *flags, code=2)
+        self.assertEqual(list(self.root.iterdir()), [self.src])
+
+    def test_size_and_depth(self):
+        self.src.write_bytes(b"[" * 41 + b'{"ms":1}' + b"]" * 41)
+        self.export(code=5, result="invalid_metrics")
+        self.src.write_bytes(b'{"ms":1}'.ljust(1024 * 1024 + 1))
+        self.export(code=3)
+        self.src = self.root / "PRIVATE.jsonl"
+        self.src.write_bytes(b'{"ms":2}\n' * 100001)
+        self.export(code=3)
+        self.src.write_bytes(b'{"ms":2}\n'.ljust(8 * 1024 * 1024 + 1))
+        self.export(code=3)
+        self.out.write_bytes(self.expected([1] * 5).ljust(1025))
+        self.check(code=3)
+
+    def test_timing_cap(self):
+        # 500,000 timed objects, spread across records below the per-record limit.
+        self.src = self.root / "PRIVATE.jsonl"
+        block = b"[" + b'{"ms":0},' * 9999 + b'{"ms":0}]\n'
+        self.src.write_bytes(block * 50)
+        self.assertEqual(json.loads(self.export())["visible_floor"], 500000)
+        self.check()
+        self.out = self.root / "overflow.json"
+        self.src.write_bytes(block * 50 + b'{"ms":0}\n')
+        self.export(code=3)
+
+    def test_no_overwrite(self):
+        self.out.write_bytes(b"PRIVATE")
+        self.export(code=4)
+        self.assertEqual(self.out.read_bytes(), b"PRIVATE")
+        self.out = self.src
+        self.export(code=4)
+        self.out = self.root / "link.json"
+        self.out.symlink_to(self.src)
+        self.export(code=4)
+        self.assertTrue(self.out.is_symlink())
+        self.check(code=4)
+
+    def test_checker_rejects_inconsistent_or_noncanonical_files(self):
+        sample = self.expected([44] * 10)
+        obj = json.loads(sample)
+        bad = [sample[:-1], b" " + sample, sample.replace(b'\n', b'\r\n'),
+               sample.replace(b'"ms_0_9":null,', b""), sample.replace(b'"ms_0_9"', b'"PRIVATE"'),
+               sample.replace(b'"ms_0_9"', b'"ms_0_\\u0039"'), sample.replace(b'10}', b'1e1}'),
+               sample.replace(b'"ms_0_9":null', b'"ms_0_9":0'),
+               self.canonical(dict(obj, PRIVATE="PRIVATE")), self.canonical(dict(obj, policy="x")),
+               self.canonical(dict(obj, visible_floor=15)), self.canonical(dict(obj, min_count="5")),
+               self.canonical(dict(obj, min_count=1)), self.canonical(dict(obj, min_count=True)),
+               self.expected([])]
+        for v in (1, 6, "10", True, 10.0, 500005):
+            bins = dict(obj["bucket_counts"], ms_10_99=v)
+            bad.append(self.canonical(dict(obj, bucket_counts=bins, visible_floor=v)))
+        for data in bad:
+            self.out.write_bytes(data)
+            self.check(code=5)
+        self.out.write_bytes(sample.replace(b'"min_count":5', b'"min_count":5,"min_count":5'))
+        self.check(code=3)
+
+    def test_checker_cannot_prove_provenance(self):
+        # Handwritten but consistent. A zero exit conveys format only.
+        self.out.write_bytes(self.expected([123] * 25))
+        self.check()
+
+
 if __name__ == "__main__":
     unittest.main()
