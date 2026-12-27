@@ -172,7 +172,10 @@ class MetricsPolicy(unittest.TestCase):
             return
         self.assertFalse(run.stderr)
         report = json.loads(run.stdout)
-        self.assertEqual(set(report), {"policy", "result", "records", "counts", "first_record"})
+        keys = {"policy", "result", "records", "counts", "first_record"}
+        if "--coverage" in args and code == 0:
+            keys.add("coverage")
+        self.assertEqual(set(report), keys)
         self.assertEqual(report["policy"], "metrics-v1")
         expected = "blocked" if code else ("conforms" if "--check" in args else "projectable")
         self.assertEqual(report["result"], expected)
@@ -214,6 +217,100 @@ class MetricsPolicy(unittest.TestCase):
         self.assertEqual(self.out.read_bytes(), expected)
         self.assertEqual(self.invoke(self.out, "--check")["counts"], {})
         self.assertEqual(self.out.read_bytes(), expected)
+
+    def test_coverage_demo_matches_export_and_dry_run(self):
+        self.jsonl((FIX / "demo.jsonl").read_bytes())
+        plain = self.invoke(self.src, "--strict", "--dry-run")
+        dry = self.invoke(self.src, "--strict", "--coverage", "--dry-run")
+        self.assertEqual(self.project("--coverage"), dry)
+        self.assertEqual(dry.pop("coverage"), {
+            "excluded_fields": 0, "excluded_items": 0, "events": 5, "timed_events": 3,
+            "records_without_timing": 0,
+            "retained_fields": {"duration_ms": 0, "events": 2, "http_status": 0, "ms": 3,
+                                "ok": 0, "spans": 0, "status": 1, "step": 2}})
+        self.assertEqual(dry, plain)
+        self.assertEqual(plain["counts"], {"omitted_field": 7})
+        self.invoke(self.out, "--check")
+        first = self.out.read_bytes()
+        self.out = self.root / "ordinary.jsonl"
+        self.project()
+        self.assertEqual(first, self.out.read_bytes())
+
+    def test_coverage_separates_selection_from_projection(self):
+        # Each skipped subtree counts once, even if it contains valid metric names.
+        child = {"step": 876543, "spans": [[{"duration_ms": 720123, "ms": 720123}]],
+                 "PRIVATE": {"ms": 5, "nested": "PRIVATE"}}
+        wrapper = {"PRIVATE": True, "a/b~": [child, {"ms": 1}, {"ms": 2}]}
+        row = {"batch": [wrapper, wrapper], "skip": {"ms": 6}, "PRIVATE": 2}
+        self.src.write_text(json.dumps(row))
+        report = self.project("--select", "/batch/*/a~1b~0/0", "--coverage")
+        self.assertEqual(report["counts"], {"omitted_field": 2})
+        cov = report["coverage"]
+        self.assertEqual((cov["excluded_fields"], cov["excluded_items"]), (4, 4))
+        self.assertEqual((cov["events"], cov["timed_events"], cov["records_without_timing"]),
+                         (4, 2, 0))
+        self.assertEqual(cov["retained_fields"], {
+            "duration_ms": 2, "ms": 2, "step": 2, "spans": 2, "events": 0,
+            "http_status": 0, "ok": 0, "status": 0})
+        for private in ("876543", "720123", "a/b~", "batch", "skip"):
+            self.assertNotIn(private, json.dumps(report))
+        self.invoke(self.out, "--check")
+
+    def test_coverage_can_explain_empty_counts(self):
+        self.jsonl(b'{"box":[{"trace":{"step":99,"spans":[{"ms":8}]},"PRIVATE":5}],"x":1}\r\n'
+                   b'{"box":[{"trace":{"step":5,"spans":[{"ok":false}]}}],"x":{"ms":7}}')
+        report = self.project("--select", "/box/*/trace", "--coverage")
+        self.assertEqual(report["counts"], {})
+        cov = report["coverage"]
+        self.assertEqual(cov["excluded_fields"], 3)
+        self.assertEqual(cov["excluded_items"], 0)
+        self.assertEqual(cov["events"], 4)
+        self.assertEqual(cov["timed_events"], 1)
+        self.assertEqual(cov["records_without_timing"], 1)
+        self.assertNotIn(b"PRIVATE", self.out.read_bytes())
+
+    def test_coverage_is_about_presence_only(self):
+        rows = [b'[{"ms":0,"duration_ms":1},{"ms":0}]', b'{"status":"timeout"}',
+                b'{"events":[{"duration_ms":0}],"ms":0}', b'{"step":0}']
+        self.jsonl(b"\n".join(rows))
+        cov = self.project("--coverage")["coverage"]
+        self.assertEqual((cov["events"], cov["timed_events"], cov["records_without_timing"]),
+                         (6, 4, 2))
+        self.assertEqual(cov["retained_fields"]["ms"], 3)
+        self.assertEqual(cov["retained_fields"]["duration_ms"], 2)
+
+    def test_coverage_ignores_private_contents_and_metric_values(self):
+        reports = []
+        for i, key in enumerate(("PRIVATE", "\u202ePRIVATE", "私人", "\x00PRIVATE")):
+            omitted = {key: [{"ms": i}] * (i + 1)}
+            event = {"ms": 10000 + i, "ok": bool(i % 2), key: omitted}
+            row = {key: omitted, "trace": [event, omitted]}
+            self.src.write_text(json.dumps(row, sort_keys=bool(i % 2)))
+            reports.append(self.invoke(self.src, "--strict", "--select", "/trace/0",
+                                       "--coverage", "--dry-run"))
+        self.assertEqual(reports, [reports[0]] * len(reports))
+        self.assertEqual(reports[0]["counts"], {"omitted_field": 1})
+        self.assertEqual(reports[0]["coverage"]["excluded_fields"], 1)
+        self.assertEqual(reports[0]["coverage"]["excluded_items"], 1)
+
+    def test_coverage_has_no_partial_results(self):
+        for bad, code in [(b'{"batch":[{"ms":1},{}]}', 5), (b'{"PRIVATE":1}', 5),
+                          (b'{"batch":[{"ok":0}]}', 5), (b'{"x":1,"x":2}', 3),
+                          (b'{"batch":', 3)]:
+            self.jsonl(b'{"batch":[{"ms":11}]}\n' + bad)
+            self.project("--coverage", "--select", "/batch/*", code=code)
+        self.out.write_bytes(b"PRIVATE")
+        self.jsonl(b'{"ms":22}\n')
+        self.invoke(self.src, "--strict", "--coverage", "--out", self.out, code=4)
+        self.assertEqual(self.out.read_bytes(), b"PRIVATE")
+        self.assertFalse(list(self.root.glob(".tracesafe-*")))
+
+    def test_coverage_only_for_strict_source(self):
+        for flags in (["--check"], ["--check-aggregate"], ["--dry-run"],
+                      ["--aggregate", "--dry-run"], ["--aggregate", "--out", self.out],
+                      ["--out", self.out], ["--strict", "--check"]):
+            self.invoke(self.root / "missing.json", "--coverage", *flags, code=2)
+        self.assertFalse(self.out.exists())
 
     def test_selection_across_arrays(self):
         raw = '{"包":[{"x/y~":[{"ms":1}]},{"x/y~":[{"ms":2}]}],"status":"PRIVATE"}'
