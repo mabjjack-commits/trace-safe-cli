@@ -195,18 +195,50 @@ STATUSES = frozenset({"ok", "error", "timeout", "cancelled", "retry", "skipped"}
 SCHEMA = set(BOUNDS) | {"status", "ok", "events", "spans"}
 
 
-def select(value, parts):
+class Coverage:
+    """Local totals only. Count fixed schema keys, never paths, user labels or values."""
+
+    def __init__(self):
+        self.excluded_fields = 0
+        self.excluded_items = 0
+        self.fields = collections.Counter(dict.fromkeys(SCHEMA, 0))
+        self.events = 0
+        self.timed_events = 0
+        self.timed_records = 0
+        self.last_timed = 0
+
+    def event(self, projected, record):
+        self.events += 1
+        self.fields.update(projected.keys())
+        if "ms" in projected or "duration_ms" in projected:
+            self.timed_events += 1
+            if self.last_timed != record:
+                self.timed_records += 1
+                self.last_timed = record
+
+    def report(self, records):
+        return {"excluded_fields": self.excluded_fields, "excluded_items": self.excluded_items,
+                "retained_fields": self.fields, "events": self.events,
+                "timed_events": self.timed_events,
+                "records_without_timing": records - self.timed_records}
+
+
+def select(value, parts, coverage=None):
     """Follow one path in every record. Array fan-out requires every branch."""
     if not parts:
         return value
     key, rest = parts[0], parts[1:]
     if isinstance(value, list):
         if key == "*" and value:
-            return [select(child, rest) for child in value]
+            return [select(child, rest, coverage) for child in value]
         if re.fullmatch(r"0|[1-9][0-9]{0,8}", key) and int(key) < len(value):
-            return select(value[int(key)], rest)
+            if coverage is not None:
+                coverage.excluded_items += len(value) - 1
+            return select(value[int(key)], rest, coverage)
     elif isinstance(value, dict) and key != "*" and key in value:
-        return select(value[key], rest)
+        if coverage is not None:
+            coverage.excluded_fields += len(value) - 1
+        return select(value[key], rest, coverage)
     raise Invalid
 
 
@@ -225,7 +257,8 @@ def metric(key, value):
 class Strict:
     """Build a fresh candidate. Any policy violation vetoes the entire batch."""
 
-    def __init__(self, checking):
+    def __init__(self, checking, coverage=False):
+        self.coverage = Coverage() if coverage else None
         self.checking = checking
         self.counts = collections.Counter()
         self.first = {}
@@ -267,6 +300,8 @@ class Strict:
                     result[name] = metric(name, item)
                 except Invalid:
                     self.note("invalid_metric")
+        if self.coverage is not None and not self.blocked:
+            self.coverage.event(result, self.record)
         return result
 
     def projected_records(self, data, lines, parts):
@@ -284,7 +319,7 @@ class Strict:
             except (ValueError, RecursionError):
                 raise Invalid(f"Invalid record {self.record}.") from None
             try:
-                selected = select(value, parts)
+                selected = select(value, parts, self.coverage)
             except Invalid:
                 self.note("selection_miss")
                 continue
@@ -306,6 +341,8 @@ class Strict:
         report = {"policy": "metrics-v1", "records": self.record,
                   "result": "blocked" if self.blocked else success,
                   "counts": self.counts, "first_record": self.first}
+        if self.coverage is not None and not self.blocked:
+            report["coverage"] = self.coverage.report(self.record)
         candidate = None if self.blocked or self.checking else output
         return candidate, json.dumps(report, sort_keys=True)
 
@@ -436,6 +473,9 @@ def main():
                              "or require that exact threshold when checking")
     parser.add_argument("--select", action=Once, metavar="POINTER",
                         help="one strict or aggregate input path, e.g. /runs/*/trace")
+    parser.add_argument("--coverage", action="store_true",
+                        help="local selection and retained field counts on successful --strict "
+                             "runs only. Counts may disclose activity")
     parser.add_argument("--rules", type=Path, action=Once, help="local JSON policy")
     parser.add_argument("--link", action="store_true", help="number equal masked strings alike")
     args = parser.parse_args()
@@ -445,6 +485,7 @@ def main():
     latency = args.aggregate or args.check_aggregate
     if (suffix not in (".json", ".jsonl")
             or (exporting and checking)
+            or (args.coverage and not args.strict)
             or ((exporting or checking) and (args.rules or args.link))
             or (args.select is not None and not exporting)
             or (args.min_count and not latency)
@@ -468,7 +509,7 @@ def main():
                 print(report, flush=True)
                 return 5
         elif args.strict or args.check:
-            policy = Strict(args.check)
+            policy = Strict(args.check, args.coverage)
             output, report = policy.process(read_file(args.source, MAX_BYTES),
                                             suffix == ".jsonl", parts)
             if policy.blocked:

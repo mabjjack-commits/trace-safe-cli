@@ -103,6 +103,29 @@ Selection starts at each record. Use exact keys, zero-based array indices, `~1` 
 
 Only the selected subtree is projected. Each discarded field inside that subtree counts once as `omitted_field`, regardless of its size. Siblings outside the selection are excluded from counts. A successful dry run reports `projectable`. Incompatible flags fail before reading input. Use `--select` only with `--strict` or `--aggregate` and keep `--rules` and `--link` for the original masking mode.
 
+### Review selection coverage locally
+
+An empty `counts` object can still mean that entire branches were skipped by `--select`. Before sharing, check which metrics survived and whether any projected record lacks timings. Add `--coverage` to a strict dry run or export.
+
+```sh
+python3 -I tracesafe.py tests/fixtures/demo.jsonl --strict --select '/events/*' --coverage --dry-run
+```
+
+Here `coverage.excluded_fields` is 7. These are siblings of the two selected `events` fields, including valid metrics such as `step`. Inside the selected arrays, `counts.omitted_field` is 3. All three projected events carry `ms` and both records have timings.
+
+| Field in `coverage` | How to read it |
+| --- | --- |
+| `excluded_fields`, `excluded_items` | Object siblings and array elements skipped along the selector. Each skipped subtree counts once. A wildcard visits every item. |
+| `retained_fields` | Number of occurrences of each of the eight public schema keys in the output, including zeros. |
+| `events`, `timed_events` | Projected objects including parent events, and how many have either timing key. Two keys on one event count once here, even when their values differ. |
+| `records_without_timing` | Records with no retained timing anywhere in their projected structure. Zero milliseconds counts as present. |
+
+The extra object appears only on successful `--strict` runs that requested it. It never changes the exported file. Checking a finished file cannot reconstruct exclusions. Masking, checks and aggregation reject this flag.
+
+**Keep coverage reports local.** Even when two exports are byte-for-byte identical, counts and changes in counts can reveal the structure, size and activity of data left out of the export. For example, start with an object whose `events` array contains 25 synthetic events. Select `/events/0`, append 12 events to the array and repeat the export. Both exports contain the same first event, but `coverage.excluded_items` rises from 24 to 36.
+
+Coverage cannot tell if the right path was selected, whether a number is an identifier or whether sharing is safe. Verify the final bytes separately with `--check`.
+
 ### What the check enforces
 
 `--check` rebuilds the allowed representation and compares the supplied text exactly. A conforming file uses sorted keys, compact ASCII JSON, one record per line and a final LF. Even reordering keys, adding whitespace, escaping a letter or converting LF to CRLF can produce `byte_mismatch`. This strict format removes extra room for hidden text. A check failure may include both a mismatch and a structural reason such as `unknown_field` or `invalid_metric`. Counts cover visited fields and records, not every nested issue in discarded branches. Reports contain fixed labels, counts and first affected 1-based record numbers. They can reveal activity.
@@ -172,6 +195,12 @@ python3 -I tracesafe.py summary.json --check-aggregate --min-count 5
 `--check-aggregate` 只读核验 1,024 字节以内的汇总 JSON。指定门槛时必须完全匹配。返回 `format_only` 仅说明格式和计数关系符合规则，手工编造的合规数据也能通过。门槛按事件计算，一人可能产生很多事件。可见计数、下界和多次发布的差异都可能泄露活动信息。该模式不提供匿名或差分隐私保证，避免分享同一批数据的多个门槛或重叠子集。
 
 如果确实需要保留逐条指标，用 `--strict --dry-run` 预检，再用 `--strict --out metrics.jsonl` 导出。严格模式只保留经过校验的计时、步骤、状态和事件结构。可用 `--select '/events/*'` 提取嵌套数组。任一记录或数组分支缺少指定路径，整批不写出。
+
+需要知道选取路径跳过了什么，可以执行 `python3 -I tracesafe.py tests/fixtures/demo.jsonl --strict --select '/events/*' --coverage --dry-run`。示例中选区外跳过 7 个同级字段，选区内另有 3 个字段被移除。即使原报告的 `counts` 为空，选区外也可能跳过整棵子树。
+
+仅在成功的严格预检或导出中，`--coverage` 会额外统计选区外跳过的字段与数组元素、保留的各类指标、事件数、含计时的事件数和完全没有计时的记录数。父子事件分别计数，同一事件有两个计时字段只算一次，不判断两者是否相符。报告不含原始值、路径或自定义字段名。统计不能确认选对了路径或可以安全分享。
+
+**覆盖报告仅供本地查看。** 即使两次导出的文件逐字节相同，计数及其变化仍可能暴露未导出部分的结构、规模和活动。例如，在包含 25 个合成事件的 `events` 数组中，用 `/events/0` 选取第一个事件，再向数组末尾追加 12 个事件后重新导出。两次导出的都是同一个事件，但 `coverage.excluded_items` 从 24 增至 36。
 
 对准备分享的文件单独执行 `python3 -I tracesafe.py metrics.jsonl --check`。只读检查同时核对字段、类型和文件格式。退出码 5 表示策略拦截，其他非零退出码也应停止分享。通过检查仍需人工确认，合规的数字可能是标识符，时间、顺序和次数也可能暴露身份或活动。
 
