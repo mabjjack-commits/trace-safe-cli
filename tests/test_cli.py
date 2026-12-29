@@ -78,6 +78,33 @@ class EntryPoint(unittest.TestCase):
         self.invoke(self.src, "--out", self.out)
         self.assertEqual(json.loads(self.out.read_text()), ["[MASKED]"] * 5 + ["ok"])
 
+    def test_signals_after_unspaced_text(self):
+        # Literal and escaped prefixes must behave alike, including inside arrays.
+        src = self.src.with_suffix(".jsonl")
+        rows = [{"note": "使用Bearer PRIVATE"},
+                {"nested": [{"note": "認証はbAsIc\u3000PRIVATE"}]},
+                {"details": ["响应中token=PRIVATE", "返回password: PRIVATE"]}]
+        data = "\r\n".join(json.dumps(row, ensure_ascii=bool(i % 2))
+                           for i, row in enumerate(rows)).encode("utf-8")
+        src.write_bytes(data)
+        dry = self.invoke(src, "--dry-run")
+        self.assertEqual(dry, self.invoke(src, "--out", self.out))
+        self.assertEqual(dry, {"records": 3, "counts": {"auth_text": 2, "assignment": 2},
+                               "first_record": {"auth_text": 1, "assignment": 3}})
+        self.assertEqual(src.read_bytes(), data)
+        self.assertEqual([json.loads(row) for row in self.out.read_bytes().splitlines()],
+                         [{"note": "[MASKED]"}, {"nested": [{"note": "[MASKED]"}]},
+                          {"details": ["[MASKED]", "[MASKED]"]}])
+
+    def test_signal_identifier_boundaries(self):
+        keep = ["notBearer sample", "myBasic example", "7Bearer demo", "_token=demo",
+                "mytoken=demo", "mySecret: demo", "Bearer", "BasicPlan"]
+        sample = "使用Bearer PRIVATE"
+        self.src.write_text(json.dumps([sample, *keep, sample]))
+        report = self.invoke(self.src, "--link", "--out", self.out)
+        self.assertEqual(report["counts"], {"auth_text": 2})
+        self.assertEqual(json.loads(self.out.read_bytes()), ["[MASKED-1]", *keep, "[MASKED-1]"])
+
     def test_header_pairs(self):
         self.src.write_text('[{"value":"PRIVATE","name":"X-API-Key"},'
                             '{"key":"cookie","value":["PRIVATE"]}]')
