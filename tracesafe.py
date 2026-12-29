@@ -101,11 +101,15 @@ for group_name, names in {
 }.items():
     FIELDS.update(dict.fromkeys(names.split(), group_name))
 
+# A Unicode word boundary misses "使用Bearer ..." because both sides are letters.
+# Limit only the preceding identifier check to ASCII, preserving Unicode whitespace.
+SIGNAL_START = r"(?<!(?a:\w))"
+
 # Match a signal, then suppress the entire value to avoid leaking suffixes.
 SIGNALS = [
-    ("auth_text", re.compile(r"\b(?:bearer|basic)\s+\S", re.I)),
+    ("auth_text", re.compile(SIGNAL_START + r"(?:bearer|basic)\s+\S", re.I)),
     ("assignment", re.compile(
-        r"""\b(?:password|passwd|(?:x[-_ ]?)?api[-_ ]?key|(?:access[-_ ]?|refresh[-_ ]?)?token|secret|authorization|cookie)["']?\s*[:=]""",
+        SIGNAL_START + r"""(?:password|passwd|(?:x[-_ ]?)?api[-_ ]?key|(?:access[-_ ]?|refresh[-_ ]?)?token|secret|authorization|cookie)["']?\s*[:=]""",
         re.I)),
     ("private_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("email_text", re.compile(r"[\w.+%-]@[\w-]+\.[\w-]")),
