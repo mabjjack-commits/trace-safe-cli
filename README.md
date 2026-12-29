@@ -160,10 +160,12 @@ Pass an explicit local JSON file with `--rules`. Both lists are optional. Keep p
 
 * Paths start at each record. Match exact case-sensitive object keys or zero-based array indices. A whole segment `*` matches any one child, including object members. Use `~1` for slash and `~0` for tilde. No recursive descent or literal star selector. Each path must match at least once across the file. A parent mask stops traversal, so remove redundant child rules. A match in one record cannot guarantee coverage elsewhere.
 * Rules only add masks. A path replaces the entire selected subtree. Next, built-in field names ignore case, dots, whitespace, underscores and hyphens. Examples include `Authorization`, `X-API-Key`, `user_id`, `email`, `input`, `messages` and `body`. An exact lowercase `name` or `key` identifying such a field also protects its sibling `value`. See `FIELDS` in [tracesafe.py](tracesafe.py) for all names.
-* Remaining string values containing a configured case-sensitive literal are replaced in full. Unmatched literals are allowed. Then `SIGNALS` checks for Bearer/Basic text, common credential assignments, private key headers and email-like fragments. The first match masks the whole string and counts once. Broad matches like “basic example” can remove useful text.
+* Remaining string values containing a configured case-sensitive literal are replaced in full. Unmatched literals are allowed. Then `SIGNALS` checks for Bearer/Basic text, common credential assignments, private key headers and email-like fragments. The first match masks the whole string and counts once. Bearer/Basic and assignment signals now match directly after non-ASCII text, as in `使用Bearer SYNTHETIC`. A preceding ASCII letter, digit or underscore still blocks that match.
 * By default every mask becomes the string `[MASKED]`, even for objects and numbers. Optional `--link` numbers equal masked strings alike in first-seen order across records. Mapping lives in process memory. Identical runs reproduce the same output. This reveals equality and frequency, existing text may resemble aliases, and unmasked copies remain unchanged. Never treat aliases as anonymous or stable IDs across files.
 
 ## Boundaries
+
+**Review masked values locally.** Ordinary text such as `选择Basic 模式` or `每token=7毫秒` can be masked in full. A fullwidth equals sign (`＝`), a fullwidth keyword or a zero-width space inside a keyword can prevent detection. Masking cannot guarantee anonymity or catch every sensitive value.
 
 **Original masking mode retains keys verbatim.** Unknown credentials, names, unstructured prompts, encoded or split values and uncommon schema variants can survive. Mask their enclosing fields explicitly. Zero counts do not establish safety. Never submit real traces or private rules to issues or CI.
 
@@ -206,4 +208,4 @@ python3 -I tracesafe.py summary.json --check-aggregate --min-count 5
 
 需要保留更多上下文时，使用原有遮盖模式。先用上方合成样例运行 `--dry-run`，查看各类替换次数和首次命中的记录编号。用 `--out` 指定新文件，已有文件不会被覆盖。可通过 `--rules` 指定嵌套字段路径和字面量，命中后替换整个字段值。可选的 `--link` 方便在一次运行中关联相同字符串，也会暴露重复关系。
 
-请在分享前逐项人工复核。原有遮盖模式保留字段名，可能误删正常文本，也可能漏掉未知密钥、用户输入和编码内容。请勿将真实日志、私密规则或未核查的输出提交到仓库。
+请在分享前逐项人工复核。原有遮盖模式现在能识别紧接中文的 Bearer、Basic 和赋值信号，如 `使用Bearer SYNTHETIC`，也可能整段误遮盖 `选择Basic 模式` 或 `每token=7毫秒`。全角等号（`＝`）、全角关键词或关键词内的零宽空格仍可能导致漏遮。该模式保留字段名，仍可能漏掉未知密钥、用户输入和编码内容，不能保证匿名或零遗漏。请勿将真实日志、私密规则或未核查的输出提交到仓库。
